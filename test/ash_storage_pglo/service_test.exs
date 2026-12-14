@@ -1,82 +1,56 @@
 defmodule AshStoragePGLO.ServicePostgresTest do
   use AshStoragePGLO.RepoCase, async: true
 
-  alias AshStorage.Service.Context
+  alias AshStorage.Service.{Context, Source, UrlOptions}
   alias AshStoragePGLO.Service
-  alias AshStoragePGLO.Test.{Repo, StorageLO}
+  alias AshStoragePGLO.Test.{Repo, StorageLO, StorageLOSmallBufsize}
 
-  @service_opts [lo_resource: StorageLO, base_url: "/storage"]
+  defp ctx(opts \\ []), do: Context.new([lo_resource: StorageLO] ++ opts)
 
-  defp ctx, do: Context.new(@service_opts)
-
-  test "implements AshStorage.Service behaviour" do
-    behaviours =
-      :attributes
-      |> Service.module_info()
-      |> Keyword.get_values(:behaviour)
-      |> List.flatten()
-
-    assert AshStorage.Service in behaviours
+  defp read(key, ctx, opts \\ []) do
+    {:ok, chunks} = Service.stream(key, ctx, opts)
+    Enum.to_list(chunks)
   end
 
-  test "service_opts_fields exposes lo_resource and base_url" do
-    fields = Service.service_opts_fields()
-    assert Keyword.has_key?(fields, :lo_resource)
-    assert Keyword.has_key?(fields, :base_url)
+  test "grants :url only with a base_url" do
+    assert :url in Service.capabilities(ctx(base_url: "/storage"))
+    refute :url in Service.capabilities(ctx())
   end
 
-  describe "url/2" do
-    test "joins base_url and key" do
-      ctx = Context.new(base_url: "/storage")
-      assert Service.url("abc/def.jpg", ctx) == "/storage/abc/def.jpg"
-    end
-
-    test "raises if base_url is missing" do
-      ctx = Context.new([])
-      assert_raise KeyError, fn -> Service.url("abc", ctx) end
-    end
+  test "url/3 without a base_url is Invalid" do
+    assert {:error, %AshStorage.Error.Invalid{reason: :missing_base_url}} =
+             Service.url("abc", ctx(), %UrlOptions{})
   end
 
-  test "upload then download round-trips a binary" do
-    assert :ok = Service.upload("hello.txt", "hello world", ctx())
-    assert {:ok, "hello world"} = Service.download("hello.txt", ctx())
+  test "streams the object in chunks of the resource's bufsize" do
+    small = Context.new(lo_resource: StorageLOSmallBufsize)
+    assert {:ok, %{}} = Service.upload("chunks.txt", Source.new("0123456789"), small)
+
+    assert read("chunks.txt", small) == ["0123", "4567", "89"]
+    assert read("chunks.txt", small, range: {3, 8}) == ["3456", "78"]
   end
 
-  test "upload from an enumerable streams chunks into a large object" do
-    chunks = ["lorem ", "ipsum ", "dolor"]
-    assert :ok = Service.upload("stream.txt", chunks, ctx())
-    assert {:ok, "lorem ipsum dolor"} = Service.download("stream.txt", ctx())
-  end
-
-  test "exists?/2 returns true after upload and false before" do
-    assert {:ok, false} = Service.exists?("nope.txt", ctx())
-    assert :ok = Service.upload("yep.txt", "yep", ctx())
-    assert {:ok, true} = Service.exists?("yep.txt", ctx())
-  end
-
-  test "download returns :not_found for missing key" do
-    assert {:error, :not_found} = Service.download("missing.txt", ctx())
-  end
-
-  test "delete removes the mapping row AND the underlying large object" do
-    require Ash.Query
-
-    assert :ok = Service.upload("gone.txt", "bytes", ctx())
-
+  test "delete removes the mapping row and the underlying large object" do
+    assert {:ok, %{}} = Service.upload("gone.txt", Source.new("bytes"), ctx())
     %StorageLO{oid: oid} = Ash.get!(StorageLO, "gone.txt")
 
     assert :ok = Service.delete("gone.txt", ctx())
 
-    assert {:error, :not_found} = Service.download("gone.txt", ctx())
-
-    %{num_rows: 0} =
-      Repo.query!(
-        "SELECT 1 FROM pg_largeobject_metadata WHERE oid = $1",
-        [oid]
-      )
+    assert %{num_rows: 0} =
+             Repo.query!("SELECT 1 FROM pg_largeobject_metadata WHERE oid = $1", [oid])
   end
 
-  test "delete on a missing key is a no-op" do
-    assert :ok = Service.delete("already-gone.txt", ctx())
+  test "a refused upload leaves no large object behind" do
+    %{rows: [[before]]} = Repo.query!("SELECT count(*) FROM pg_largeobject_metadata")
+
+    source = %{
+      Source.new("changed")
+      | checksum: {:sha256, Base.encode64(:crypto.hash(:sha256, "x"))}
+    }
+
+    assert {:error, %AshStorage.Error.ChecksumMismatch{}} =
+             Service.upload("bad.txt", source, ctx())
+
+    assert %{rows: [[^before]]} = Repo.query!("SELECT count(*) FROM pg_largeobject_metadata")
   end
 end

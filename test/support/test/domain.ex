@@ -5,5 +5,6 @@ defmodule AshStoragePGLO.Test.Domain do
   resources do
     resource AshStoragePGLO.Test.StorageLO
     resource AshStoragePGLO.Test.StorageLOLargeBufsize
+    resource AshStoragePGLO.Test.StorageLOSmallBufsize
   end
 end
