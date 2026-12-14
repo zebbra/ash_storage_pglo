@@ -22,16 +22,22 @@ defmodule AshStoragePGLO.MixProject do
   end
 
   defp elixirc_paths(:test), do: ["lib", "test/support"]
+  defp elixirc_paths(:dev), do: ["lib", "dev"]
   defp elixirc_paths(_), do: ["lib"]
 
   defp deps do
     [
       {:ash, ash_version("~> 3.5")},
       {:ash_postgres, "~> 2.0"},
+      {:ash_oban, "~> 0.7", optional: true},
       {:ash_storage, github: "ash-project/ash_storage"},
       {:pg_large_objects, "~> 0.2"},
       {:sourceror, "~> 1.7", only: [:dev, :test]},
       # dev/test dependencies
+      {:phoenix, "~> 1.7", only: :dev},
+      {:phoenix_live_view, "~> 1.0", only: :dev},
+      {:ash_phoenix, "~> 2.0", only: :dev},
+      {:bandit, "~> 1.0", only: :dev},
       {:ex_doc, "~> 0.37-rc", only: [:dev, :test], runtime: false},
       {:ex_check, "~> 0.12", only: [:dev, :test]},
       {:credo, ">= 0.0.0", only: [:dev, :test], runtime: false},
@@ -57,6 +63,12 @@ defmodule AshStoragePGLO.MixProject do
     [
       sobelow: "sobelow --skip",
       credo: "credo --strict",
+      dev: "run --no-halt dev.exs --config config",
+      "dev.setup": ["deps.get", "ash_postgres.create", "dev.migrate"],
+      "dev.migrate": "ash_postgres.migrate --migrations-path dev/repo/migrations",
+      "dev.generate_migrations":
+        "ash_postgres.generate_migrations --domains Demo.Domain --snapshot-path dev/resource_snapshots --migration-path dev/repo/migrations",
+      "dev.reset": ["ash_postgres.drop", "ash_postgres.create", "dev.migrate"],
       "test.migrate": "ash_postgres.migrate --migrations-path priv/test_repo/migrations",
       "test.generate_migrations":
         "ash_postgres.generate_migrations --domains AshStoragePGLO.Test.Domain --snapshot-path priv/resource_snapshots/test_repo --migration-path priv/test_repo/migrations",
