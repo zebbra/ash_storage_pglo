@@ -16,9 +16,9 @@ PostgreSQL large objects are a good fit when you want:
 - **Multiple nodes.** Data can be accessed from multiple nodes without additional services.
 - **Multiple environments.** Use the same service for `:dev`, `:prod`, and `:test` environments.
 - **One storage target.** Backups, snapshots, and replication cover your uploads automatically.
-- **Transactional writes.** Storing data as PG large object and creating the blob resource run in the same transation — if either fails, both roll back.
+- **Verified writes.** Each upload is checked against its SHA-256 in the transaction that stores it; bytes that do not match are rolled back and leave nothing behind.
 - **Automatic cleanup.** The `lo_manage` trigger this library installs ties each large object's lifetime to the row that references it. Delete the row, the bytes go too — no orphans.
-- **Streaming.** Supports streaming blobs of up to 4TB for reads and writes.
+- **Streaming.** Reads stream in chunks of the mapping resource's `bufsize`, ranges included, for blobs of up to 4TB.
 
 It's *not* a good fit if you need CDN edge caching, cross-region reads, or files larger than what a single Postgres instance can comfortably hold. See the `pg_large_objects` [considerations doc](https://github.com/frerich/pg_large_objects/blob/main/CONSIDERATIONS.md) for the trade-offs.
 
@@ -29,7 +29,7 @@ AshStoragePGLO is not yet published to Hex. For now, depend on it from source:
 ```elixir
 def deps do
   [
-    {:ash_storage, "~> 0.1"},
+    {:ash_storage, github: "ash-project/ash_storage"},
     {:ash_storage_pglo, github: "zebbra/ash_storage_pglo"}
   ]
 end
@@ -69,7 +69,7 @@ defmodule MyApp.StorageLO do
 end
 ```
 
-The `AshStoragePGLO.Resource` extension adds the `:key` and `:oid` attributes, the actions the service dispatches through (`:import`, `:download`, `:destroy`), and an `lo_manage BEFORE UPDATE OR DELETE` trigger as a `custom_statement` — so whenever a mapping row is deleted, its underlying large object is unlinked in the same transaction.
+The `AshStoragePGLO.Resource` extension adds the `:key` and `:oid` attributes, the actions the service dispatches through (`:import`, which verifies the bytes against an optional `:sha256`, and `:destroy`), a `:download` action that returns the whole object, and an `lo_manage BEFORE UPDATE OR DELETE` trigger as a `custom_statement` — so whenever a mapping row is deleted, its underlying large object is unlinked in the same transaction.
 
 Register `StorageLO` in your domain:
 
@@ -88,7 +88,7 @@ Run `mix ash.codegen create_storage_lo_table`. The generated migration will crea
 
 ### 2. AshStorage blob and attachment resources
 
-These are the usual AshStorage resources — AshStoragePGLO doesn't replace them. A minimal pair:
+These are the usual AshStorage resources — AshStoragePGLO doesn't replace them. The blob resource declares the service under a name:
 
 ```elixir
 defmodule MyApp.StorageBlob do
@@ -100,6 +100,10 @@ defmodule MyApp.StorageBlob do
   postgres do
     table "storage_blobs"
     repo MyApp.Repo
+  end
+
+  services do
+    service :primary, {AshStoragePGLO.Service, lo_resource: MyApp.StorageLO, base_url: "/storage"}
   end
 
   blob do
@@ -136,7 +140,7 @@ end
 
 ### 3. Host resource
 
-Wire `AshStoragePGLO.Service` into any resource that declares attachments:
+Name the service in any resource that declares attachments:
 
 ```elixir
 defmodule MyApp.Post do
@@ -146,10 +150,7 @@ defmodule MyApp.Post do
     extensions: [AshStorage]
 
   storage do
-    service {AshStoragePGLO.Service,
-             lo_resource: MyApp.StorageLO,
-             base_url: "/storage"}
-
+    service :primary
     blob_resource MyApp.StorageBlob
     attachment_resource MyApp.StorageAttachment
 
@@ -162,21 +163,17 @@ end
 
 ### 4. Serving downloads
 
-Mount `AshStorage.Plug.Proxy` in your router. It calls `AshStoragePGLO.Service.download/2` and streams the result:
+Mount `AshStorage.Plug.Proxy` on the service's name. It streams the file from the large object:
 
 ```elixir
 scope "/", MyAppWeb do
   forward "/storage", AshStorage.Plug.Proxy,
-    service: {AshStoragePGLO.Service, lo_resource: MyApp.StorageLO}
+    blob_resource: MyApp.StorageBlob,
+    service: :primary
 end
 ```
 
-The `base_url` you set on the service must match the path you forward at — the service's `url/2` produces `"#{base_url}/#{key}"`, and the Proxy plug dispatches on the remainder.
-
-**Limitations:** 
-
-- All service opts (incl. `base_url`) is stored on the blob database record. 
-- `AshStorage.Plug.Proxy` currently does not support caching.
+The `base_url` you set on the service must match the path you forward at — the service's `url/3` produces `"#{base_url}/#{key}"`, and the Proxy plug dispatches on the remainder.
 
 ## Usage
 
@@ -196,22 +193,22 @@ post.cover_image_url
 #=> "/storage/01h9z8qtabc..."
 ```
 
-Destroying the photo cascades through AshStorage's dependent-attachment handler, which calls `AshStoragePGLO.Service.delete/2`. That in turn runs a bulk destroy on the mapping row — and the `lo_manage` trigger cleans up the underlying large object in the same transaction. No orphaned bytes.
+Purging the file runs `AshStoragePGLO.Service.delete/2`, a bulk destroy on the mapping row — and the `lo_manage` trigger removes the underlying large object in the same transaction. No orphaned bytes.
 
 ## Service options
 
 The `{AshStoragePGLO.Service, opts}` tuple takes:
 
 - `:lo_resource` — **required.** The `AshStoragePGLO.Resource` mapping resource (e.g. `MyApp.StorageLO`).
-- `:base_url` — **required for `url/2`.** The path where `AshStorage.Plug.Proxy` is mounted.
+- `:base_url` — the path where `AshStorage.Plug.Proxy` is mounted. Without it the service grants no `:url`, and URL calculations fail.
 
-**Note:** All service options are stored on the blob resource by `ash_storage`. Existing blobs must be updated if options are changed!
+The service grants `:logical_checksum`, `:range` and `:serve_by_key`, and `:url` with a `:base_url`. It keeps no state per blob.
 
 ## Limitations
 
-- **No direct uploads.** `direct_upload/2` is not implemented — large objects need an open DB connection, so there's no meaningful presigned flow.
-- **No streaming.** `AshStorage.Plug.Proxy` reads the full binary into memory before sending the response. Fine for photos, not for multi-GB files. An (upstream?) streaming plug is a plausible future addition.
-- **No caching.** `AshStorage.Plug.Proxy` does not support caching, yet. 
+- **No direct uploads.** Large objects need an open DB connection, so there's no meaningful presigned flow; the service does not grant `:direct_upload`.
+- **No checksum from `head/2`.** It reports the size only; the library verifies a download against the blob's own checksum.
+- **No caching.** `AshStorage.Plug.Proxy` does not support caching, yet.
 
 ## Documentation
 

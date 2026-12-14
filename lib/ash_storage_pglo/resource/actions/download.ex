@@ -13,8 +13,8 @@ defmodule AshStoragePGLO.Resource.Actions.Download do
   `AshStoragePGLO.Resource.Info.bufsize/1`.
 
   Returns `{:ok, binary}` on success and `{:ok, nil}` when no row with
-  the given key exists. The action is declared with `allow_nil? true`,
-  so the service layer translates `nil` into its own `:not_found` error.
+  the given key exists. `AshStoragePGLO.Service` does not use it: it
+  streams the object in chunks instead.
   """
 
   use Ash.Resource.Actions.Implementation

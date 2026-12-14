@@ -48,6 +48,12 @@ defmodule AshStoragePGLO.Resource.Transformers.SetupLO do
         public?: true
       )
 
+    {:ok, sha256_arg} =
+      Builder.build_action_argument(:sha256, :string,
+        allow_nil?: true,
+        public?: true
+      )
+
     {:ok, import_change} =
       Builder.build_action_change(AshStoragePGLO.Resource.Changes.Import)
 
@@ -61,7 +67,7 @@ defmodule AshStoragePGLO.Resource.Transformers.SetupLO do
            Builder.add_action(dsl_state, :create, :import,
              primary?: true,
              accept: [:key],
-             arguments: [data_arg],
+             arguments: [data_arg, sha256_arg],
              changes: [import_change]
            ),
          {:ok, dsl_state} <-

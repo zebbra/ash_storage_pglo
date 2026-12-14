@@ -8,107 +8,178 @@ defmodule AshStoragePGLO.Service do
 
   ## Configuration
 
-      storage do
-        service {AshStoragePGLO.Service,
-                 lo_resource: MyApp.Gallery.StorageLO,
-                 base_url: "/storage"}
+  Declare it on the blob resource, under a name:
+
+      services do
+        service :primary,
+                {AshStoragePGLO.Service, lo_resource: MyApp.StorageLO, base_url: "/storage"}
       end
 
-  Mount `AshStorage.Plug.Proxy` to serve downloads:
+  Mount `AshStorage.Plug.Proxy` on that name to serve downloads:
 
       forward "/storage", AshStorage.Plug.Proxy,
-        service: {AshStoragePGLO.Service,
-                  lo_resource: MyApp.Gallery.StorageLO}
+        blob_resource: MyApp.StorageBlob,
+        service: :primary
 
   ## Options
 
   - `:lo_resource` — required. The `AshStoragePGLO.Resource` mapping resource.
-  - `:base_url` — required for `url/2`. The path where `AshStorage.Plug.Proxy`
-    is mounted.
+  - `:base_url` — the path where `AshStorage.Plug.Proxy` is mounted. Without
+    it the service grants no `:url`.
+
+  ## Capabilities
+
+  `:logical_checksum`, `:range` and `:serve_by_key`, and `:url` with a
+  `:base_url`. A read streams the large object in chunks of the mapping
+  resource's `bufsize`, each in a transaction of its own, so the stream can
+  be consumed outside one.
   """
 
-  @behaviour AshStorage.Service
+  use AshStorage.Service
 
+  alias Ash.Error.Changes.InvalidArgument
+  alias AshStorage.Error
   alias AshStorage.Service.Context
+  alias AshStorage.Service.Source
+  alias PgLargeObjects.LargeObject
 
   require Ash.Query
 
   @impl true
-  def service_opts_fields do
-    [
-      lo_resource: [type: :atom, allow_nil?: false],
-      base_url: [type: :string]
-    ]
+  def capabilities(%Context{service_opts: opts}) do
+    granted = [:logical_checksum, :range, :serve_by_key]
+    if Keyword.get(opts, :base_url), do: [:url | granted], else: granted
   end
 
   @impl true
-  def upload(key, data, %Context{} = ctx) when is_binary(key) do
-    lo_resource = resource!(ctx)
+  def upload(key, %Source{} = source, %Context{} = ctx) when is_binary(key) do
+    {:sha256, expected} = Source.checksum(source, :sha256)
+    input = %{key: key, data: Source.stream(source), sha256: expected}
 
-    with {:ok, _row} <- Ash.create(lo_resource, %{key: key, data: data}, action: :import) do
-      :ok
+    case Ash.create(resource!(ctx), input, action: :import) do
+      {:ok, _row} -> {:ok, %{}}
+      {:error, error} -> {:error, upload_error(error, ctx, key, expected)}
     end
   end
 
   @impl true
-  def download(key, %Context{} = ctx) when is_binary(key) do
-    lo_resource = resource!(ctx)
+  def stream(key, %Context{} = ctx, opts) when is_binary(key) do
+    resource = resource!(ctx)
 
-    lo_resource
-    |> Ash.ActionInput.for_action(:download, %{key: key})
-    |> Ash.run_action()
-    |> case do
-      {:ok, nil} -> {:error, :not_found}
-      {:ok, binary} -> {:ok, binary}
-      {:error, error} -> {:error, error}
+    with {:ok, oid, size} <- locate(resource, ctx, :stream, key) do
+      {first, stop} = bounds(Keyword.get(opts, :range), size)
+      {:ok, chunks(resource, ctx, key, oid, first, stop)}
+    end
+  end
+
+  @impl true
+  def head(key, %Context{} = ctx) when is_binary(key) do
+    with {:ok, _oid, size} <- locate(resource!(ctx), ctx, :head, key) do
+      {:ok, %{byte_size: size, checksum: nil, content_type: nil}}
     end
   end
 
   @impl true
   def delete(key, %Context{} = ctx) when is_binary(key) do
-    lo_resource = resource!(ctx)
-
     result =
-      lo_resource
+      ctx
+      |> resource!()
       |> Ash.Query.filter(key == ^key)
       |> Ash.bulk_destroy(:destroy, %{})
 
     case result do
       %Ash.BulkResult{status: :success} -> :ok
-      %Ash.BulkResult{status: :error, errors: errors} -> {:error, errors}
+      %Ash.BulkResult{} -> {:error, error(Error.Unavailable, ctx, :delete, key)}
     end
   end
 
   @impl true
-  def exists?(key, %Context{} = ctx) when is_binary(key) do
-    lo_resource = resource!(ctx)
-
-    exists? =
-      lo_resource
-      |> Ash.Query.filter(key == ^key)
-      |> Ash.exists?()
-
-    {:ok, exists?}
-  end
-
-  @impl true
-  def url(key, %Context{} = ctx) do
-    base_url = Keyword.fetch!(ctx.service_opts, :base_url)
-    "#{base_url}/#{key}"
-  end
-
-  # --- helpers -------------------------------------------------------------
-
-  # `ash_storage` persists `service_opts` on the blob row and reconstitutes
-  # them later for async purge / dependent-attachment cleanup. The stored
-  # form goes through `Ash.Type.Keyword.cast_stored/2`, which doesn't cast
-  # individual field values — so our `:lo_resource` atom comes back as a
-  # string on the delete path. Coerce it here so the service works whether
-  # it's being called with fresh opts or reconstituted ones.
-  defp resource!(%Context{service_opts: opts}) do
-    case Keyword.fetch!(opts, :lo_resource) do
-      module when is_atom(module) -> module
-      binary when is_binary(binary) -> String.to_existing_atom(binary)
+  def url(key, %Context{service_opts: opts} = ctx, %AshStorage.Service.UrlOptions{}) do
+    case Keyword.get(opts, :base_url) do
+      nil -> {:error, error(Error.Invalid, ctx, :url, key, :missing_base_url)}
+      base_url -> {:ok, "#{base_url}/#{key}"}
     end
+  end
+
+  defp resource!(%Context{service_opts: opts}), do: Keyword.fetch!(opts, :lo_resource)
+
+  defp repo(resource), do: AshPostgres.DataLayer.Info.repo(resource, :mutate)
+
+  defp upload_error(error, ctx, key, expected) do
+    case Enum.find(Map.get(error, :errors, []), &match?(%InvalidArgument{field: :sha256}, &1)) do
+      %InvalidArgument{value: actual} ->
+        %Error.ChecksumMismatch{
+          service: ctx.service,
+          operation: :upload,
+          key: key,
+          algorithm: :sha256,
+          expected: expected,
+          actual: actual
+        }
+
+      nil ->
+        error(Error.Unavailable, ctx, :upload, key)
+    end
+  end
+
+  defp locate(resource, ctx, operation, key) do
+    result =
+      Ash.transact(resource, fn ->
+        with {:ok, %{oid: oid}} <- Ash.get(resource, key, not_found_error?: false),
+             {:ok, lob} <- LargeObject.open(repo(resource), oid),
+             {:ok, size} <- LargeObject.size(lob) do
+          {oid, size}
+        else
+          _ -> {:error, :not_found}
+        end
+      end)
+
+    case result do
+      {:ok, {oid, size}} -> {:ok, oid, size}
+      {:error, _} -> {:error, error(Error.NotFound, ctx, operation, key)}
+    end
+  end
+
+  # The first byte to read and the one after the last, within the object
+  defp bounds(nil, size), do: {0, size}
+  defp bounds({first, nil}, size), do: {min(first, size), size}
+  defp bounds({first, last}, size), do: {min(first, size), min(last + 1, size)}
+
+  defp chunks(resource, ctx, key, oid, first, stop) do
+    bufsize = AshStoragePGLO.Resource.Info.bufsize(resource)
+
+    Stream.unfold(first, fn
+      position when position >= stop ->
+        nil
+
+      position ->
+        case read(resource, oid, position, min(bufsize, stop - position)) do
+          {:ok, ""} -> nil
+          {:ok, chunk} -> {chunk, position + byte_size(chunk)}
+          {:error, _} -> raise error(Error.NotFound, ctx, :stream, key)
+        end
+    end)
+  end
+
+  defp read(resource, oid, position, length) do
+    repo = repo(resource)
+
+    repo.transaction(fn ->
+      with {:ok, lob} <- LargeObject.open(repo, oid),
+           {:ok, _position} <- LargeObject.seek(lob, position),
+           {:ok, chunk} <- LargeObject.read(lob, length) do
+        chunk
+      else
+        {:error, reason} -> repo.rollback(reason)
+      end
+    end)
+  end
+
+  defp error(module, ctx, operation, key) do
+    module.exception(service: ctx.service, operation: operation, key: key)
+  end
+
+  defp error(module, ctx, operation, key, reason) do
+    module.exception(service: ctx.service, operation: operation, key: key, reason: reason)
   end
 end

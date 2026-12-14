@@ -25,7 +25,8 @@ defmodule AshStoragePGLO.Resource do
   - a `:key` string primary-key attribute
   - an `:oid` attribute typed as `AshStoragePGLO.Type.OID` (maps to
     Postgres `oid`)
-  - `:create`, `:read`, and `:destroy` actions
+  - `:import` (create, with an optional `:sha256` check), `:read`, `:destroy`
+    and `:download` actions
   - a `lo_manage` `BEFORE UPDATE OR DELETE` trigger as a
     `custom_statement` on the resource's postgres block
   """
