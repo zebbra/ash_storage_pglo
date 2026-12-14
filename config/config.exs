@@ -7,6 +7,6 @@ config :ash, :default_string_length_count, :codepoints
 
 config :logger, level: :warning
 
-if config_env() in [:test, :dev] do
+if config_env() == :test do
   import_config "#{config_env()}.exs"
 end
