@@ -37,6 +37,7 @@ defmodule AshStoragePGLO.Service do
 
   use AshStorage.Service
 
+  alias Ash.Error.Changes.InvalidArgument
   alias AshStorage.Error
   alias AshStorage.Service.Context
   alias AshStorage.Service.Source
@@ -52,26 +53,13 @@ defmodule AshStoragePGLO.Service do
 
   @impl true
   def upload(key, %Source{} = source, %Context{} = ctx) when is_binary(key) do
-    resource = resource!(ctx)
-    repo = repo(resource)
     {:sha256, expected} = Source.checksum(source, :sha256)
-    ref = make_ref()
+    input = %{key: key, data: Source.stream(source), sha256: expected}
 
-    result =
-      repo.transaction(fn ->
-        with {:ok, _row} <-
-               Ash.create(resource, %{key: key, data: hashing(source, ref)}, action: :import),
-             ^expected <- received_hash(ref) do
-          :ok
-        else
-          {:error, _} -> repo.rollback(error(Error.Unavailable, ctx, :upload, key))
-          actual -> repo.rollback(mismatch(ctx, key, expected, actual))
-        end
-      end)
-
-    _ = received_hash(ref)
-
-    with {:ok, :ok} <- result, do: {:ok, %{}}
+    case Ash.create(resource!(ctx), input, action: :import) do
+      {:ok, _row} -> {:ok, %{}}
+      {:error, error} -> {:error, upload_error(error, ctx, key, expected)}
+    end
   end
 
   @impl true
@@ -117,48 +105,32 @@ defmodule AshStoragePGLO.Service do
 
   defp repo(resource), do: AshPostgres.DataLayer.Info.repo(resource, :mutate)
 
-  # The source's bytes; once consumed, their SHA-256 is sent to this process
-  defp hashing(source, ref) do
-    owner = self()
+  defp upload_error(error, ctx, key, expected) do
+    case Enum.find(Map.get(error, :errors, []), &match?(%InvalidArgument{field: :sha256}, &1)) do
+      %InvalidArgument{value: actual} ->
+        %Error.ChecksumMismatch{
+          service: ctx.service,
+          operation: :upload,
+          key: key,
+          algorithm: :sha256,
+          expected: expected,
+          actual: actual
+        }
 
-    Stream.transform(
-      Source.stream(source),
-      fn -> :crypto.hash_init(:sha256) end,
-      fn chunk, hash -> {[chunk], :crypto.hash_update(hash, chunk)} end,
-      fn hash -> send(owner, {ref, Base.encode64(:crypto.hash_final(hash))}) end
-    )
-  end
-
-  defp received_hash(ref) do
-    receive do
-      {^ref, hash} -> hash
-    after
-      0 -> nil
+      nil ->
+        error(Error.Unavailable, ctx, :upload, key)
     end
   end
 
-  defp mismatch(ctx, key, expected, actual) do
-    %Error.ChecksumMismatch{
-      service: ctx.service,
-      operation: :upload,
-      key: key,
-      algorithm: :sha256,
-      expected: expected,
-      actual: actual
-    }
-  end
-
   defp locate(resource, ctx, operation, key) do
-    repo = repo(resource)
-
     result =
-      repo.transaction(fn ->
+      Ash.transact(resource, fn ->
         with {:ok, %{oid: oid}} <- Ash.get(resource, key, not_found_error?: false),
-             {:ok, lob} <- LargeObject.open(repo, oid),
+             {:ok, lob} <- LargeObject.open(repo(resource), oid),
              {:ok, size} <- LargeObject.size(lob) do
           {oid, size}
         else
-          _ -> repo.rollback(:not_found)
+          _ -> {:error, :not_found}
         end
       end)
 

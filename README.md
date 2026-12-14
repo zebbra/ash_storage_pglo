@@ -29,7 +29,7 @@ AshStoragePGLO is not yet published to Hex. For now, depend on it from source:
 ```elixir
 def deps do
   [
-    {:ash_storage, "~> 0.1"},
+    {:ash_storage, github: "ash-project/ash_storage"},
     {:ash_storage_pglo, github: "zebbra/ash_storage_pglo"}
   ]
 end
@@ -69,7 +69,7 @@ defmodule MyApp.StorageLO do
 end
 ```
 
-The `AshStoragePGLO.Resource` extension adds the `:key` and `:oid` attributes, the actions the service dispatches through (`:import`, `:download`, `:destroy`), and an `lo_manage BEFORE UPDATE OR DELETE` trigger as a `custom_statement` — so whenever a mapping row is deleted, its underlying large object is unlinked in the same transaction.
+The `AshStoragePGLO.Resource` extension adds the `:key` and `:oid` attributes, the actions the service dispatches through (`:import`, which verifies the bytes against an optional `:sha256`, and `:destroy`), a `:download` action that returns the whole object, and an `lo_manage BEFORE UPDATE OR DELETE` trigger as a `custom_statement` — so whenever a mapping row is deleted, its underlying large object is unlinked in the same transaction.
 
 Register `StorageLO` in your domain:
 
